@@ -1,17 +1,35 @@
 name: build-kernel
 
-# 三个构建目标，全部用「从原厂 kernel.img 里提取的真实出厂 config」编译，
-# 不再用开源包给的 merge_hi6250_defconfig（那份和 ROM 实际内核行为不一致）。
+# hi6250（荣耀9i / LLD-AL20）内核自动构建
 #
-#   stock       原厂 4.9.148 源码 + 出厂 config          → 行为等同官方内核
-#   ksu         4.9.171 + KernelSU（版本号 4.9.171）    → 新内核，vendor 模块不匹配
-#   ksu-compat  4.9.171 + KernelSU（版本号报 4.9.148）  → 让 /vendor 的 .ko 还能加载
+# 全部用「从原厂 kernel.img 里提取的真实出厂 config」编译，不用开源包的
+# merge_hi6250_defconfig（那份和 ROM 实际行为不一致，缺 CRYPTO_RSA / HW_VOWIFI 等）。
 #
-# 手动：Actions → build-kernel → Run workflow
-# 自动：push tag（v 开头）或改动 ci/ 目录
+# 可选参数（Actions → build-kernel → Run workflow）：
+#   ksu      both / with / without  —— 要不要编 KernelSU 版
+#   name     内核标识，默认 TeYun@114514（走 KBUILD_BUILD_USER/HOST，
+#            只出现在 /proc/version 的括号里，不进 vermagic）
+#   publish  是否发到 Release
+#
+# 目标矩阵：
+#   stock       原厂 4.9.148 源码，无 KSU           uname -r = 4.9.148
+#   ksu         4.9.171 + KSU                       uname -r = 4.9.171
+#   ksu-compat  4.9.171 + KSU，SUBLEVEL 改回 148     uname -r = 4.9.148（vendor .ko 可加载）
+#   noksu       4.9.171，无 KSU                     uname -r = 4.9.171
 on:
   workflow_dispatch:
     inputs:
+      ksu:
+        description: 'KernelSU 版本'
+        type: choice
+        options:
+          - both
+          - with
+          - without
+        default: both
+      name:
+        description: '内核标识 USER@HOST（显示在 /proc/version；填 - 表示不设置）'
+        default: 'TeYun@114514'
       publish:
         description: '构建完成后发布到 Release'
         type: boolean
@@ -24,7 +42,6 @@ on:
       - 'v*'
     branches:
       - master
-      - original-4.9.148
     paths:
       - 'ci/**'
       - '.github/workflows/build-kernel.yml'
@@ -41,30 +58,92 @@ env:
   CROSS_COMPILE: aarch64-linux-android-
   TOOLCHAIN_ASSET: aarch64-linux-android-4.9.tar.xz
   TOOLCHAIN_CACHE_KEY: toolchain-aarch64-linux-android-4.9-v1
-  KBUILD_USER: TeYun
-  KBUILD_HOST: '114514'
 
 jobs:
+  # 根据输入算出要编哪几个目标，产出 matrix JSON 给 build 用
+  prepare:
+    name: 解析构建参数
+    runs-on: ubuntu-22.04
+    outputs:
+      matrix: ${{ steps.gen.outputs.matrix }}
+      kuser: ${{ steps.gen.outputs.kuser }}
+      khost: ${{ steps.gen.outputs.khost }}
+    steps:
+      - name: 生成矩阵
+        id: gen
+        env:
+          KSU_MODE: ${{ inputs.ksu || 'both' }}
+          KBUILD_NAME: ${{ inputs.name || 'TeYun@114514' }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+
+          mode = os.environ.get('KSU_MODE') or 'both'
+          if mode not in ('both', 'with', 'without'):
+              mode = 'both'
+
+          # stock 永远编（救砖/对照用），其余按 ksu 模式追加
+          targets = [{
+              'target': 'stock',
+              'source_ref': 'original-4.9.148',
+              'sublevel': '148',
+              'ksu': 'false',
+              'label': '原厂 4.9.148 源码，无 KernelSU',
+          }]
+          if mode in ('both', 'with'):
+              targets.append({
+                  'target': 'ksu',
+                  'source_ref': 'master',
+                  'sublevel': '171',
+                  'ksu': 'true',
+                  'label': '4.9.171 + KernelSU',
+              })
+              targets.append({
+                  'target': 'ksu-compat',
+                  'source_ref': 'master',
+                  'sublevel': '148',
+                  'ksu': 'true',
+                  'label': '4.9.171 + KernelSU，版本号报 4.9.148',
+              })
+          if mode in ('both', 'without'):
+              targets.append({
+                  'target': 'noksu',
+                  'source_ref': 'master',
+                  'sublevel': '171',
+                  'ksu': 'false',
+                  'label': '4.9.171，无 KernelSU',
+              })
+
+          # 内核标识：USER@HOST，只影响 /proc/version，不影响 vermagic
+          name = (os.environ.get('KBUILD_NAME') or '').strip()
+          if name in ('', '-'):
+              kuser, khost = 'aosp', 'hi6250'
+          elif '@' in name:
+              kuser, khost = name.split('@', 1)
+          else:
+              kuser, khost = name, 'hi6250'
+          kuser, khost = kuser or 'aosp', khost or 'hi6250'
+
+          with open('/tmp/gen.out', 'w') as f:
+              f.write('matrix=' + json.dumps({'include': targets}) + '\n')
+              f.write('kuser=' + kuser + '\n')
+              f.write('khost=' + khost + '\n')
+
+          print('--- 本次目标 ---')
+          for t in targets:
+              print('  %-12s %-18s sublevel %s  ksu %s' % (t['target'], t['source_ref'], t['sublevel'], t['ksu']))
+          print('内核标识: %s@%s' % (kuser, khost))
+          PY
+          cat /tmp/gen.out >> "$GITHUB_OUTPUT"
+
   build:
     name: ${{ matrix.target }}
+    needs: prepare
     runs-on: ubuntu-22.04
     timeout-minutes: 150
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - target: stock
-            source_ref: original-4.9.148
-            sublevel: '148'
-            ksu: 'false'
-          - target: ksu
-            source_ref: master
-            sublevel: '171'
-            ksu: 'true'
-          - target: ksu-compat
-            source_ref: master
-            sublevel: '148'
-            ksu: 'true'
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
 
     steps:
       - name: 检出 ${{ matrix.source_ref }}
@@ -108,15 +187,18 @@ jobs:
           set -euo pipefail
           export PATH="$PWD/.toolchain/bin:$PATH"
           cd src
-          # 版本号：源码树是 4.9.171，ksu-compat 目标要让它报 4.9.148，
+          # 版本号：master 树是 4.9.171，ksu-compat / stock 要让 uname -r 报 4.9.148，
           # 这样 /vendor 里华为签名 .ko 的 vermagic 才对得上
           sed -i "s/^SUBLEVEL = .*/SUBLEVEL = ${{ matrix.sublevel }}/" Makefile
           grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) =' Makefile
           mkdir -p ../out
           cp ci/configs/kernel-orig.config ../out/.config
+          # 出厂 config 的 LOCALVERSION 必须是空，否则进 vermagic，vendor .ko 全拒载
+          ./scripts/config --file ../out/.config -s LOCALVERSION "" 2>/dev/null || true
+          sed -i 's/^CONFIG_LOCALVERSION=.*/CONFIG_LOCALVERSION=""/' ../out/.config
           make ARCH=arm64 O="$PWD/../out" olddefconfig
           if [ "${{ matrix.ksu }}" = "true" ] && [ -f drivers/kernelsu/Kconfig ]; then
-            # 出厂 config 没开 KPROBES，KernelSU 的 manual hook 需要手工插桩，
+            # 出厂 config 没开 KPROBES，KernelSU 的 manual hook 要手工插桩，
             # 所以补开 kprobe 走 KSU_KPROBES_HOOK（纯机制，不影响 vermagic/ABI）
             ./scripts/config --file ../out/.config \
               -e KPROBES -e KRETPROBES -e KPROBE_EVENTS \
@@ -132,16 +214,17 @@ jobs:
           cd src
           # -fcommon：宿主机 gcc>=10 默认 -fno-common，会让 yylloc 重复定义
           # LOCALVERSION= ：防止 setlocalversion 追加 "+"（会污染 vermagic）
+          # KBUILD_BUILD_USER/HOST：TeYun@114514 只出现在 /proc/version 括号里
           # KBUILD_BUILD_TIMESTAMP：取提交时间，同一 commit 产物可复现
           make ARCH=arm64 O="$PWD/../out" -j"$(nproc)" LOCALVERSION= \
-            KBUILD_BUILD_USER="$KBUILD_USER" \
-            KBUILD_BUILD_HOST="$KBUILD_HOST" \
+            KBUILD_BUILD_USER="${{ needs.prepare.outputs.kuser }}" \
+            KBUILD_BUILD_HOST="${{ needs.prepare.outputs.khost }}" \
             KBUILD_BUILD_VERSION=1 \
             KBUILD_BUILD_TIMESTAMP="$(git log -1 --format=%cD)" \
             HOSTCFLAGS="-Wall -Wmissing-prototypes -Wstrict-prototypes -O2 -fomit-frame-pointer -std=gnu89 -fcommon" \
             Image.gz
           make -s ARCH=arm64 O="$PWD/../out" LOCALVERSION= kernelrelease | tee /tmp/krel.txt
-          strings ../out/vmlinux | grep -m1 'Linux version' || true
+          strings ../out/vmlinux | grep -m1 'Linux version' | tee /tmp/version.txt
 
       - name: 打包内核镜像
         run: |
@@ -158,6 +241,8 @@ jobs:
             --output "dist/$NAME.img"
           cp out/System.map "dist/$NAME-System.map"
           cp out/.config "dist/$NAME-defconfig"
+          # vermagic 自检：必须与 4.9.x SMP preempt mod_unload modversions aarch64 同形
+          strings out/vmlinux | grep -m1 'mod_unload' | tee /tmp/vermagic.txt || true
           ( cd dist && zip -q -9 "$NAME.zip" "$NAME.img" )
           ( cd dist && sha256sum "$NAME.img" "$NAME.zip" "$NAME-Image.gz" > "$NAME-SHA256SUMS.txt" )
           ls -lh dist
@@ -165,14 +250,16 @@ jobs:
       - name: 写入构建摘要
         run: |
           {
-            echo "### ${{ matrix.target }}"
+            echo "### ${{ matrix.target }} — ${{ matrix.label }}"
             echo
             echo "| 项目 | 值 |"
             echo "|---|---|"
             echo "| uname -r | \`$KREL\` |"
+            echo "| /proc/version | \`$(cat /tmp/version.txt)\` |"
+            echo "| vermagic | \`$(cat /tmp/vermagic.txt 2>/dev/null)\` |"
             echo "| 源码 | \`${{ matrix.source_ref }}\` @ \`$GITHUB_SHA\` |"
             echo "| KernelSU | \`${{ matrix.ksu }}\` |"
-            echo "| config | 出厂 config（ci/configs/kernel-orig.config） |"
+            echo "| 内核标识 | \`${{ needs.prepare.outputs.kuser }}@${{ needs.prepare.outputs.khost }}\` |"
             echo
             echo '```'
             cat "dist/$NAME-SHA256SUMS.txt"
@@ -189,7 +276,7 @@ jobs:
 
   publish:
     name: 发布 Release
-    needs: build
+    needs: [prepare, build]
     if: github.ref_type == 'tag' || inputs.publish
     runs-on: ubuntu-22.04
     steps:
@@ -202,7 +289,7 @@ jobs:
       - name: 创建 / 更新 Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          INPUT_TAG: ${{ github.event.inputs.release_tag }}
+          INPUT_TAG: ${{ inputs.release_tag }}
         run: |
           set -euo pipefail
           TAG="$INPUT_TAG"
@@ -215,13 +302,15 @@ jobs:
           fi
           ls -lh dist
           NOTES=$(printf '%s\n' \
-            "hi6250 / LLD-AL20 内核，全部用从原厂 kernel.img 提取的出厂 config 编译。" \
+            "hi6250 / LLD-AL20 内核。全部用从原厂 \`kernel.img\` 提取的出厂 config 编译，" \
+            "内核标识 \`${{ needs.prepare.outputs.kuser }}@${{ needs.prepare.outputs.khost }}\` 只出现在 \`/proc/version\`，不进 vermagic。" \
             "" \
-            "| 文件 | 说明 |" \
-            "|---|---|" \
-            "| \`*-stock*\` | 原厂 4.9.148 源码，行为等同官方内核 |" \
-            "| \`*-ksu-*\` | 4.9.171 + KernelSU，uname -r 报 4.9.171 |" \
-            "| \`*-ksu-compat*\` | 4.9.171 + KernelSU，uname -r 报 4.9.148（vendor 模块可加载） |" \
+            "| 文件 | uname -r | KernelSU | /vendor 的 .ko |" \
+            "|---|---|---|---|" \
+            "| \`*-stock*\` | 4.9.148 | 无 | 能加载 |" \
+            "| \`*-ksu-*\` | 4.9.171 | 有 | 拒绝加载 |" \
+            "| \`*-ksu-compat*\` | 4.9.148 | 有 | 大概率能加载 |" \
+            "| \`*-noksu*\` | 4.9.171 | 无 | 拒绝加载 |" \
             "" \
             "刷入：" \
             '```' \
@@ -229,8 +318,9 @@ jobs:
             "fastboot flash kernel <img>" \
             "fastboot -w" \
             '```')
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --clobber
+          # -R：本 job 没 checkout，gh 找不到 git 仓库，必须显式指定
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* -R "$GITHUB_REPOSITORY" --clobber
           else
-            gh release create "$TAG" dist/* --title "hi6250 kernel $TAG" --notes "$NOTES"
+            gh release create "$TAG" dist/* -R "$GITHUB_REPOSITORY" --title "hi6250 kernel $TAG" --notes "$NOTES"
           fi
