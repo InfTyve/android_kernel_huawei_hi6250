@@ -1,0 +1,236 @@
+name: build-kernel
+
+# 三个构建目标，全部用「从原厂 kernel.img 里提取的真实出厂 config」编译，
+# 不再用开源包给的 merge_hi6250_defconfig（那份和 ROM 实际内核行为不一致）。
+#
+#   stock       原厂 4.9.148 源码 + 出厂 config          → 行为等同官方内核
+#   ksu         4.9.171 + KernelSU（版本号 4.9.171）    → 新内核，vendor 模块不匹配
+#   ksu-compat  4.9.171 + KernelSU（版本号报 4.9.148）  → 让 /vendor 的 .ko 还能加载
+#
+# 手动：Actions → build-kernel → Run workflow
+# 自动：push tag（v 开头）或改动 ci/ 目录
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: '构建完成后发布到 Release'
+        type: boolean
+        default: false
+      release_tag:
+        description: 'Release tag（留空自动生成）'
+        default: ''
+  push:
+    tags:
+      - 'v*'
+    branches:
+      - master
+      - original-4.9.148
+    paths:
+      - 'ci/**'
+      - '.github/workflows/build-kernel.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-kernel-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ARCH: arm64
+  CROSS_COMPILE: aarch64-linux-android-
+  TOOLCHAIN_ASSET: aarch64-linux-android-4.9.tar.xz
+  TOOLCHAIN_CACHE_KEY: toolchain-aarch64-linux-android-4.9-v1
+  KBUILD_USER: TeYun
+  KBUILD_HOST: '114514'
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: stock
+            source_ref: original-4.9.148
+            sublevel: '148'
+            ksu: 'false'
+          - target: ksu
+            source_ref: master
+            sublevel: '171'
+            ksu: 'true'
+          - target: ksu-compat
+            source_ref: master
+            sublevel: '148'
+            ksu: 'true'
+
+    steps:
+      - name: 检出 ${{ matrix.source_ref }}
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.source_ref }}
+          path: src
+          fetch-depth: 1
+
+      - name: 安装构建依赖
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev zip unzip xz-utils cpio kmod
+
+      - name: 还原工具链缓存
+        uses: actions/cache@v4
+        with:
+          path: .toolchain
+          key: ${{ env.TOOLCHAIN_CACHE_KEY }}
+
+      - name: 准备 GCC 4.9 工具链
+        run: |
+          set -euo pipefail
+          if [ -x .toolchain/bin/aarch64-linux-android-gcc ]; then
+            echo "工具链已缓存"
+          else
+            URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/toolchain-4.9/${TOOLCHAIN_ASSET}"
+            curl -fL --retry 3 --retry-delay 5 -o /tmp/tc.tar.xz "$URL"
+            mkdir -p .toolchain
+            tar -xJf /tmp/tc.tar.xz -C .toolchain
+          fi
+          # AOSP 的 gcc 驱动是 python 包装脚本，老版本 shebang 指向 python2
+          for f in .toolchain/bin/aarch64-linux-android-gcc .toolchain/bin/aarch64-linux-android-g++; do
+            [ -f "$f" ] && head -1 "$f" | grep -q python && sed -i '1s|.*|#!/usr/bin/env python3|' "$f"
+          done
+          .toolchain/bin/aarch64-linux-android-gcc --version | head -1
+
+      - name: 配置内核（出厂 config）
+        run: |
+          set -euo pipefail
+          export PATH="$PWD/.toolchain/bin:$PATH"
+          cd src
+          # 版本号：源码树是 4.9.171，ksu-compat 目标要让它报 4.9.148，
+          # 这样 /vendor 里华为签名 .ko 的 vermagic 才对得上
+          sed -i "s/^SUBLEVEL = .*/SUBLEVEL = ${{ matrix.sublevel }}/" Makefile
+          grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) =' Makefile
+          mkdir -p ../out
+          cp ci/configs/kernel-orig.config ../out/.config
+          make ARCH=arm64 O="$PWD/../out" olddefconfig
+          if [ "${{ matrix.ksu }}" = "true" ] && [ -f drivers/kernelsu/Kconfig ]; then
+            # 出厂 config 没开 KPROBES，KernelSU 的 manual hook 需要手工插桩，
+            # 所以补开 kprobe 走 KSU_KPROBES_HOOK（纯机制，不影响 vermagic/ABI）
+            ./scripts/config --file ../out/.config \
+              -e KPROBES -e KRETPROBES -e KPROBE_EVENTS \
+              -e KSU -d KSU_MANUAL_HOOK -e KSU_KPROBES_HOOK
+            make ARCH=arm64 O="$PWD/../out" olddefconfig
+          fi
+          grep -E '^CONFIG_(KSU|KPROBES|KRETPROBES|LOCALVERSION|MODVERSIONS|MODULE_SIG)' ../out/.config || true
+
+      - name: 编译 Image.gz
+        run: |
+          set -euo pipefail
+          export PATH="$PWD/.toolchain/bin:$PATH"
+          cd src
+          # -fcommon：宿主机 gcc>=10 默认 -fno-common，会让 yylloc 重复定义
+          # LOCALVERSION= ：防止 setlocalversion 追加 "+"（会污染 vermagic）
+          # KBUILD_BUILD_TIMESTAMP：取提交时间，同一 commit 产物可复现
+          make ARCH=arm64 O="$PWD/../out" -j"$(nproc)" LOCALVERSION= \
+            KBUILD_BUILD_USER="$KBUILD_USER" \
+            KBUILD_BUILD_HOST="$KBUILD_HOST" \
+            KBUILD_BUILD_VERSION=1 \
+            KBUILD_BUILD_TIMESTAMP="$(git log -1 --format=%cD)" \
+            HOSTCFLAGS="-Wall -Wmissing-prototypes -Wstrict-prototypes -O2 -fomit-frame-pointer -std=gnu89 -fcommon" \
+            Image.gz
+          make -s ARCH=arm64 O="$PWD/../out" LOCALVERSION= kernelrelease | tee /tmp/krel.txt
+          strings ../out/vmlinux | grep -m1 'Linux version' || true
+
+      - name: 打包内核镜像
+        run: |
+          set -euo pipefail
+          KREL=$(cat /tmp/krel.txt)
+          NAME="kernel-${KREL}-${{ matrix.target }}"
+          echo "NAME=$NAME" >> "$GITHUB_ENV"
+          echo "KREL=$KREL" >> "$GITHUB_ENV"
+          mkdir -p dist
+          cp out/arch/arm64/boot/Image.gz "dist/$NAME-Image.gz"
+          python3 src/ci/mkbootimg-hi6250.py \
+            --header src/ci/bootheader-hi6250.bin \
+            --kernel out/arch/arm64/boot/Image.gz \
+            --output "dist/$NAME.img"
+          cp out/System.map "dist/$NAME-System.map"
+          cp out/.config "dist/$NAME-defconfig"
+          ( cd dist && zip -q -9 "$NAME.zip" "$NAME.img" )
+          ( cd dist && sha256sum "$NAME.img" "$NAME.zip" "$NAME-Image.gz" > "$NAME-SHA256SUMS.txt" )
+          ls -lh dist
+
+      - name: 写入构建摘要
+        run: |
+          {
+            echo "### ${{ matrix.target }}"
+            echo
+            echo "| 项目 | 值 |"
+            echo "|---|---|"
+            echo "| uname -r | \`$KREL\` |"
+            echo "| 源码 | \`${{ matrix.source_ref }}\` @ \`$GITHUB_SHA\` |"
+            echo "| KernelSU | \`${{ matrix.ksu }}\` |"
+            echo "| config | 出厂 config（ci/configs/kernel-orig.config） |"
+            echo
+            echo '```'
+            cat "dist/$NAME-SHA256SUMS.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 上传 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.NAME }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    name: 发布 Release
+    needs: build
+    if: github.ref_type == 'tag' || inputs.publish
+    runs-on: ubuntu-22.04
+    steps:
+      - name: 收集产物
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: 创建 / 更新 Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ github.event.inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          TAG="$INPUT_TAG"
+          if [ -z "$TAG" ]; then
+            if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+              TAG="$GITHUB_REF_NAME"
+            else
+              TAG="build-$(date -u +%Y%m%d-%H%M)-${GITHUB_SHA:0:7}"
+            fi
+          fi
+          ls -lh dist
+          NOTES=$(printf '%s\n' \
+            "hi6250 / LLD-AL20 内核，全部用从原厂 kernel.img 提取的出厂 config 编译。" \
+            "" \
+            "| 文件 | 说明 |" \
+            "|---|---|" \
+            "| \`*-stock*\` | 原厂 4.9.148 源码，行为等同官方内核 |" \
+            "| \`*-ksu-*\` | 4.9.171 + KernelSU，uname -r 报 4.9.171 |" \
+            "| \`*-ksu-compat*\` | 4.9.171 + KernelSU，uname -r 报 4.9.148（vendor 模块可加载） |" \
+            "" \
+            "刷入：" \
+            '```' \
+            "fastboot --disable-verification flash vbmeta ven/vbmeta.img" \
+            "fastboot flash kernel <img>" \
+            "fastboot -w" \
+            '```')
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --title "hi6250 kernel $TAG" --notes "$NOTES"
+          fi
