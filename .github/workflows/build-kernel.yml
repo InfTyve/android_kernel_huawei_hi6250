@@ -197,14 +197,26 @@ jobs:
           ./scripts/config --file ../out/.config -s LOCALVERSION "" 2>/dev/null || true
           sed -i 's/^CONFIG_LOCALVERSION=.*/CONFIG_LOCALVERSION=""/' ../out/.config
           make ARCH=arm64 O="$PWD/../out" olddefconfig
-          if [ "${{ matrix.ksu }}" = "true" ] && [ -f drivers/kernelsu/Kconfig ]; then
-            # 出厂 config 没开 KPROBES，KernelSU 的 manual hook 要手工插桩，
-            # 所以补开 kprobe 走 KSU_KPROBES_HOOK（纯机制，不影响 vermagic/ABI）
-            ./scripts/config --file ../out/.config \
-              -e KPROBES -e KRETPROBES -e KPROBE_EVENTS \
-              -e KSU -d KSU_MANUAL_HOOK -e KSU_KPROBES_HOOK
+          if [ -f drivers/kernelsu/Kconfig ]; then
+            if [ "${{ matrix.ksu }}" = "true" ]; then
+              # 出厂 config 没开 KPROBES，KernelSU 的 manual hook 要手工插桩，
+              # 所以补开 kprobe 走 KSU_KPROBES_HOOK（纯机制，不影响 vermagic/ABI）
+              ./scripts/config --file ../out/.config \
+                -e KPROBES -e KRETPROBES -e KPROBE_EVENTS \
+                -e KSU -d KSU_MANUAL_HOOK -e KSU_KPROBES_HOOK
+            else
+              # drivers/kernelsu/Kconfig 里 config KSU 是 default y，
+              # olddefconfig 会把它自动打开（然后因为没 KPROBES 而编译失败），
+              # 所以不带 KSU 的目标必须显式关掉
+              ./scripts/config --file ../out/.config -d KSU
+            fi
             make ARCH=arm64 O="$PWD/../out" olddefconfig
           fi
+          # 自检：KSU 实际状态必须和 matrix 声明一致
+          WANT="${{ matrix.ksu }}"
+          GOT=$(grep -qE '^CONFIG_KSU=y|^CONFIG_KSU=m' ../out/.config && echo true || echo false)
+          echo "KSU 期望=$WANT 实际=$GOT"
+          [ "$WANT" = "$GOT" ] || { echo "KernelSU 状态与目标不符，中止"; exit 1; }
           grep -E '^CONFIG_(KSU|KPROBES|KRETPROBES|LOCALVERSION|MODVERSIONS|MODULE_SIG)' ../out/.config || true
 
       - name: 编译 Image.gz
