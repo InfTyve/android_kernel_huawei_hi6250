@@ -196,6 +196,15 @@ jobs:
             [ -f "$f" ] && head -1 "$f" | grep -q python && sed -i '1s|.*|#!/usr/bin/env python3|' "$f"
           done
           .toolchain/bin/aarch64-linux-android-gcc --version | head -1
+          # 出厂 config 开了 GCC_PLUGIN_RANDSTRUCT / STRUCTLEAK，需要 gcc-plugin 头
+          PLUGIN_DIR=$(.toolchain/bin/aarch64-linux-android-gcc -print-file-name=plugin)
+          echo "plugin dir: $PLUGIN_DIR"
+          if [ -f "$PLUGIN_DIR/include/gcc-plugin.h" ]; then
+            echo "OK: gcc-plugin.h 存在，可以编译 RANDSTRUCT/STRUCTLEAK"
+          else
+            echo "::error::工具链缺少 $PLUGIN_DIR/include/gcc-plugin.h，无法编译 RANDSTRUCT/STRUCTLEAK"
+            exit 1
+          fi
 
       - name: 配置内核（出厂 config）
         run: |
