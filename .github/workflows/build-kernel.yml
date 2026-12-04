@@ -8,7 +8,9 @@ name: build-kernel
 # 可选参数（Actions → build-kernel → Run workflow）：
 #   ksu      both / with / without  —— 要不要编 KernelSU 版
 #   name     内核标识，默认 TeYun@114514（走 KBUILD_BUILD_USER/HOST，
-#            只出现在 /proc/version 的括号里，不进 vermagic）
+#            决定 /proc/version 括号里的 user@host）
+#   suffix   勾上则该名字也追加到 uname -r，设置页「内核版本」可见，
+#            变成 4.9.148-TeYun@114514 这种
 #   publish  是否发到 Release
 #
 # 目标矩阵：
@@ -30,6 +32,10 @@ on:
       name:
         description: '内核标识 USER@HOST（显示在 /proc/version；填 - 表示不设置）'
         default: 'TeYun@114514'
+      suffix:
+        description: '把名字也追加到 uname -r（设置页「内核版本」可见，如 4.9.148-TeYun@114514）'
+        type: boolean
+        default: false
       publish:
         description: '构建完成后发布到 Release'
         type: boolean
@@ -68,12 +74,14 @@ jobs:
       matrix: ${{ steps.gen.outputs.matrix }}
       kuser: ${{ steps.gen.outputs.kuser }}
       khost: ${{ steps.gen.outputs.khost }}
+      lsuffix: ${{ steps.gen.outputs.lsuffix }}
     steps:
       - name: 生成矩阵
         id: gen
         env:
           KSU_MODE: ${{ inputs.ksu || 'both' }}
           KBUILD_NAME: ${{ inputs.name || 'TeYun@114514' }}
+          SUFFIX: ${{ inputs.suffix }}
         run: |
           python3 - <<'PY'
           import json, os
@@ -124,15 +132,22 @@ jobs:
               kuser, khost = name, 'hi6250'
           kuser, khost = kuser or 'aosp', khost or 'hi6250'
 
+          # 是否把名字也塞进 uname -r（进 CONFIG_LOCALVERSION/LOCALVERSION）。
+          # 4.9 的 same_magic() 在模块带 CRC（CONFIG_MODVERSIONS=y）时会跳过
+          # vermagic 的第一个 token（版本号），所以加了后缀 vendor 模块照样能加载。
+          want_suffix = (os.environ.get('SUFFIX') or '').strip().lower() in ('true', '1', 'yes')
+          lsuffix = ('-' + name) if (want_suffix and name and name != '-') else ''
+
           with open('/tmp/gen.out', 'w') as f:
               f.write('matrix=' + json.dumps({'include': targets}) + '\n')
               f.write('kuser=' + kuser + '\n')
               f.write('khost=' + khost + '\n')
+              f.write('lsuffix=' + lsuffix + '\n')
 
           print('--- 本次目标 ---')
           for t in targets:
               print('  %-12s %-18s sublevel %s  ksu %s' % (t['target'], t['source_ref'], t['sublevel'], t['ksu']))
-          print('内核标识: %s@%s' % (kuser, khost))
+          print('内核标识: %s@%s   版本后缀: %s' % (kuser, khost, lsuffix or '(无)'))
           PY
           cat /tmp/gen.out >> "$GITHUB_OUTPUT"
 
@@ -225,17 +240,20 @@ jobs:
           export PATH="$PWD/.toolchain/bin:$PATH"
           cd src
           # -fcommon：宿主机 gcc>=10 默认 -fno-common，会让 yylloc 重复定义
-          # LOCALVERSION= ：防止 setlocalversion 追加 "+"（会污染 vermagic）
-          # KBUILD_BUILD_USER/HOST：TeYun@114514 只出现在 /proc/version 括号里
+          # LOCALVERSION：显式传值，一是防止 setlocalversion 追加 "+"（会污染 vermagic），
+          #   二是 suffix=true 时把名字变成 uname -r 的后缀（-TeYun@114514）
+          # KBUILD_BUILD_USER/HOST：决定 /proc/version 括号里的 user@host
           # KBUILD_BUILD_TIMESTAMP：取提交时间，同一 commit 产物可复现
-          make ARCH=arm64 O="$PWD/../out" -j"$(nproc)" LOCALVERSION= \
+          LV="${{ needs.prepare.outputs.lsuffix }}"
+          echo "LOCALVERSION='$LV'"
+          make ARCH=arm64 O="$PWD/../out" -j"$(nproc)" LOCALVERSION="$LV" \
             KBUILD_BUILD_USER="${{ needs.prepare.outputs.kuser }}" \
             KBUILD_BUILD_HOST="${{ needs.prepare.outputs.khost }}" \
             KBUILD_BUILD_VERSION=1 \
             KBUILD_BUILD_TIMESTAMP="$(git log -1 --format=%cD)" \
             HOSTCFLAGS="-Wall -Wmissing-prototypes -Wstrict-prototypes -O2 -fomit-frame-pointer -std=gnu89 -fcommon" \
             Image.gz
-          make -s ARCH=arm64 O="$PWD/../out" LOCALVERSION= kernelrelease | tee /tmp/krel.txt
+          make -s ARCH=arm64 O="$PWD/../out" LOCALVERSION="$LV" kernelrelease | tee /tmp/krel.txt
           strings ../out/vmlinux | grep -m1 'Linux version' | tee /tmp/version.txt
 
       - name: 打包内核镜像
@@ -272,6 +290,7 @@ jobs:
             echo "| 源码 | \`${{ matrix.source_ref }}\` @ \`$GITHUB_SHA\` |"
             echo "| KernelSU | \`${{ matrix.ksu }}\` |"
             echo "| 内核标识 | \`${{ needs.prepare.outputs.kuser }}@${{ needs.prepare.outputs.khost }}\` |"
+            echo "| 版本后缀 | \`${{ needs.prepare.outputs.lsuffix || '(无)' }}\` |"
             echo
             echo '```'
             cat "dist/$NAME-SHA256SUMS.txt"
@@ -314,15 +333,20 @@ jobs:
           fi
           ls -lh dist
           NOTES=$(printf '%s\n' \
-            "hi6250 / LLD-AL20 内核。全部用从原厂 \`kernel.img\` 提取的出厂 config 编译，" \
-            "内核标识 \`${{ needs.prepare.outputs.kuser }}@${{ needs.prepare.outputs.khost }}\` 只出现在 \`/proc/version\`，不进 vermagic。" \
+            "hi6250 / LLD-AL20 内核，全部用从原厂 \`kernel.img\` 提取的出厂 config 编译。" \
+            "内核标识 \`${{ needs.prepare.outputs.kuser }}@${{ needs.prepare.outputs.khost }}\` 出现在 \`/proc/version\`；版本后缀 \`${{ needs.prepare.outputs.lsuffix || '(无)' }}\` 出现在 \`uname -r\`。" \
             "" \
-            "| 文件 | uname -r | KernelSU | /vendor 的 .ko |" \
+            "| 文件 | 源码 | uname -r | KernelSU |" \
             "|---|---|---|---|" \
-            "| \`*-stock*\` | 4.9.148 | 无 | 能加载 |" \
-            "| \`*-ksu-*\` | 4.9.171 | 有 | 拒绝加载 |" \
-            "| \`*-ksu-compat*\` | 4.9.148 | 有 | 大概率能加载 |" \
-            "| \`*-noksu*\` | 4.9.171 | 无 | 拒绝加载 |" \
+            "| \`*-stock*\` | 原厂 4.9.148 | 4.9.148 | 无 |" \
+            "| \`*-ksu*\` | master 4.9.171 | 4.9.171 | 有 |" \
+            "| \`*-ksu-compat*\` | master（版本号改回 148） | 4.9.148 | 有 |" \
+            "| \`*-noksu*\` | master 4.9.171 | 4.9.171 | 无 |" \
+            "" \
+            "关于 \`/vendor\` 的闭源 \`.ko\`：\`CONFIG_MODVERSIONS=y\` 时内核只比较 vermagic 里" \
+            "版本号之后的部分（\`SMP preempt mod_unload modversions aarch64\`），版本号本身被忽略；" \
+            "真正决定能否加载的是符号 CRC。如果 dmesg 里出现 \`disagrees\`，说明 stable 补丁改动了" \
+            "被引用的头文件，这类目标就只能用 \`stock\`。" \
             "" \
             "刷入：" \
             '```' \
