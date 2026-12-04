@@ -61,9 +61,13 @@ concurrency:
 
 env:
   ARCH: arm64
-  CROSS_COMPILE: aarch64-linux-android-
-  TOOLCHAIN_ASSET: aarch64-linux-android-4.9.tar.xz
-  TOOLCHAIN_CACHE_KEY: toolchain-aarch64-linux-android-4.9-v1
+  # 换 Linaro 4.9.4 (aarch64-elf)：AOSP 的 aarch64-linux-android-4.9 不带
+  # gcc plugin 支持（-print-file-name=plugin 返回字面 "plugin"），编不了
+  # RANDSTRUCT/STRUCTLEAK，而出厂 config 这两项是 y。
+  CROSS_COMPILE: aarch64-elf-
+  TOOLCHAIN_REPO: https://github.com/growtopiajaw/aarch64-linux-android-4.9.git
+  TOOLCHAIN_BRANCH: linaro
+  TOOLCHAIN_CACHE_KEY: toolchain-linaro-4.9.4-elf-v1
 
 jobs:
   # 根据输入算出要编哪几个目标，产出 matrix JSON 给 build 用
@@ -183,21 +187,21 @@ jobs:
       - name: 准备 GCC 4.9 工具链
         run: |
           set -euo pipefail
-          if [ -x .toolchain/bin/aarch64-linux-android-gcc ]; then
+          if [ -x .toolchain/bin/aarch64-elf-gcc ]; then
             echo "工具链已缓存"
           else
-            URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/toolchain-4.9/${TOOLCHAIN_ASSET}"
-            curl -fL --retry 3 --retry-delay 5 -o /tmp/tc.tar.xz "$URL"
+            rm -rf /tmp/tc
+            git clone --depth 1 -b "$TOOLCHAIN_BRANCH" "$TOOLCHAIN_REPO" /tmp/tc
             mkdir -p .toolchain
-            tar -xJf /tmp/tc.tar.xz -C .toolchain
+            cp -a /tmp/tc/. .toolchain/
+            rm -rf .toolchain/.git
           fi
-          # AOSP 的 gcc 驱动是 python 包装脚本，老版本 shebang 指向 python2
-          for f in .toolchain/bin/aarch64-linux-android-gcc .toolchain/bin/aarch64-linux-android-g++; do
-            [ -f "$f" ] && head -1 "$f" | grep -q python && sed -i '1s|.*|#!/usr/bin/env python3|' "$f"
-          done
-          .toolchain/bin/aarch64-linux-android-gcc --version | head -1
+          chmod +x .toolchain/bin/* 2>/dev/null || true
+          export LD_LIBRARY_PATH="$PWD/.toolchain/lib:$PWD/.toolchain/lib64:${LD_LIBRARY_PATH:-}"
+          echo "LD_LIBRARY_PATH=$PWD/.toolchain/lib:$PWD/.toolchain/lib64" >> "$GITHUB_ENV"
+          .toolchain/bin/aarch64-elf-gcc --version | head -1
           # 出厂 config 开了 GCC_PLUGIN_RANDSTRUCT / STRUCTLEAK，需要 gcc-plugin 头
-          PLUGIN_DIR=$(.toolchain/bin/aarch64-linux-android-gcc -print-file-name=plugin)
+          PLUGIN_DIR=$(.toolchain/bin/aarch64-elf-gcc -print-file-name=plugin)
           echo "plugin dir: $PLUGIN_DIR"
           if [ -f "$PLUGIN_DIR/include/gcc-plugin.h" ]; then
             echo "OK: gcc-plugin.h 存在，可以编译 RANDSTRUCT/STRUCTLEAK"
