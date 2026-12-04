@@ -1,0 +1,174 @@
+name: build-official
+
+# 华为官方开源包「原版」构建 —— 纯对照组
+#
+# 目的：验证不加任何 KSU 补丁、不改源码、只用华为给出的 config，
+#       编出来的内核 WiFi 到底能不能用。
+#
+# 与本仓库其他 workflow 的区别：
+#   - 源码：original-4.9.148（华为官方开源包原样，本分支就是它的副本）
+#   - 配置：ci/configs/kernel-orig.config（从原厂 kernel.img 提取的出厂配置，不额外开 RANDSTRUCT）
+#   - 唯一改动：关闭 MODULE_SIG（开源包不带 huawei_signing_key.pem，开着编不过；
+#     它只校验外部 .ko 签名，不改变任何结构体布局与运行时行为）
+#   - 工具链：AOSP aarch64-linux-android-4.9（与华为文档推荐的 4.9 一致）
+#
+# 参数：
+#   name    内核标识，写入 /proc/version 括号内
+#   suffix  勾上则追加到 uname -r
+
+on:
+  workflow_dispatch:
+    inputs:
+      name:
+        description: '内核标识 USER@HOST（填 - 表示不设置）'
+        default: 'TeYun@114514'
+      suffix:
+        description: '把名字也追加到 uname -r'
+        type: boolean
+        default: false
+  push:
+    branches:
+      - huawei-stock
+    paths:
+      - 'ci/**'
+      - '.github/workflows/build-official.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-official-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ARCH: arm64
+  CROSS_COMPILE: aarch64-linux-android-
+  TOOLCHAIN_ASSET: aarch64-linux-android-4.9.tar.xz
+  TOOLCHAIN_CACHE_KEY: toolchain-aosp-4.9-v1
+
+jobs:
+  build:
+    name: 官方原版 4.9.148
+    runs-on: ubuntu-22.04
+    steps:
+      - name: 检出源码
+        uses: actions/checkout@v4
+        with:
+          path: src
+          fetch-depth: 1
+
+      - name: 安装构建依赖
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev zip unzip xz-utils cpio kmod
+
+      - name: 还原工具链缓存
+        uses: actions/cache@v4
+        with:
+          path: .toolchain
+          key: ${{ env.TOOLCHAIN_CACHE_KEY }}
+
+      - name: 准备 GCC 4.9 工具链
+        run: |
+          set -euo pipefail
+          if [ -x .toolchain/bin/aarch64-linux-android-gcc ]; then
+            echo "工具链已缓存"
+          else
+            URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/toolchain-4.9/${TOOLCHAIN_ASSET}"
+            curl -fL --retry 3 --retry-delay 5 -o /tmp/tc.tar.xz "$URL"
+            mkdir -p .toolchain
+            tar -xJf /tmp/tc.tar.xz -C .toolchain
+          fi
+          # AOSP 的 gcc 驱动是 python 包装脚本，老版本 shebang 指向 python2
+          for f in .toolchain/bin/aarch64-linux-android-gcc .toolchain/bin/aarch64-linux-android-g++; do
+            [ -f "$f" ] && head -1 "$f" | grep -q python && sed -i '1s|.*|#!/usr/bin/env python3|' "$f"
+          done
+          .toolchain/bin/aarch64-linux-android-gcc --version | head -1
+
+      - name: 配置内核（官方出厂 config）
+        run: |
+          set -euo pipefail
+          export PATH="$PWD/.toolchain/bin:$PATH"
+          cd src
+          grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) =' Makefile
+          mkdir -p ../out
+          cp ci/configs/kernel-orig.config ../out/.config
+          # LOCALVERSION 必须为空，否则进 vermagic
+          sed -i 's/^CONFIG_LOCALVERSION=.*/CONFIG_LOCALVERSION=""/' ../out/.config
+          # 唯一改动：关闭模块签名（开源包没有华为私钥）
+          ./scripts/config --file ../out/.config -d MODULE_SIG -d MODULE_SIG_ALL -d MODULE_SIG_FORCE -d SYSTEM_DATA_VERIFICATION
+          grep -q '^CONFIG_MODULE_SIG' ../out/.config && { echo "MODULE_SIG 未关掉，中止"; exit 1; } || true
+          make ARCH=arm64 O="$PWD/../out" olddefconfig
+          echo "=== 关键配置自检 ==="
+          grep -E '^CONFIG_(MODVERSIONS|MODULE_SIG|LOCALVERSION|PREEMPT|SMP|CFG80211|HI1102_WIFI)=' ../out/.config || true
+          grep -E 'CONFIG_GCC_PLUGIN' ../out/.config || echo "GCC_PLUGIN*: 未启用（官方 config 原样）"
+          echo "=== 版本 ==="
+          make -s ARCH=arm64 O="$PWD/../out" kernelrelease
+
+      - name: 编译 Image.gz
+        run: |
+          set -euo pipefail
+          export PATH="$PWD/.toolchain/bin:$PATH"
+          cd src
+          LV=""
+          if [ "${{ inputs.suffix }}" = "true" ]; then LV="-${{ inputs.name || 'TeYun@114514' }}"; fi
+          echo "LOCALVERSION='$LV'"
+          KUSER="${KBUILD_NAME%%@*}"; KHOST="${KBUILD_NAME##*@}"
+          make ARCH=arm64 O="$PWD/../out" -j"$(nproc)" LOCALVERSION="$LV" \
+            KBUILD_BUILD_USER="$KUSER" \
+            KBUILD_BUILD_HOST="$KHOST" \
+            KBUILD_BUILD_VERSION=1 \
+            KBUILD_BUILD_TIMESTAMP="$(git log -1 --format=%cD)" \
+            HOSTCFLAGS="-Wall -Wmissing-prototypes -Wstrict-prototypes -O2 -fomit-frame-pointer -std=gnu89 -fcommon" \
+            Image.gz
+          make -s ARCH=arm64 O="$PWD/../out" LOCALVERSION="$LV" kernelrelease | tee /tmp/krel.txt
+          strings ../out/vmlinux | grep -m1 'Linux version' | tee /tmp/version.txt
+        env:
+          KBUILD_NAME: ${{ inputs.name || 'TeYun@114514' }}
+
+      - name: 打包内核镜像
+        run: |
+          set -euo pipefail
+          KREL=$(cat /tmp/krel.txt)
+          NAME="kernel-${KREL}-official"
+          echo "NAME=$NAME" >> "$GITHUB_ENV"
+          echo "KREL=$KREL" >> "$GITHUB_ENV"
+          mkdir -p dist
+          cp out/arch/arm64/boot/Image.gz "dist/$NAME-Image.gz"
+          python3 src/ci/mkbootimg-hi6250.py \
+            --header src/ci/bootheader-hi6250.bin \
+            --kernel out/arch/arm64/boot/Image.gz \
+            --output "dist/$NAME.img"
+          cp out/System.map "dist/$NAME-System.map"
+          cp out/.config "dist/$NAME-config"
+          strings out/vmlinux | grep -m1 'mod_unload' | tee /tmp/vermagic.txt || true
+          ( cd dist && zip -q -9 "$NAME.zip" "$NAME.img" )
+          ( cd dist && sha256sum "$NAME".* > "$NAME-SHA256SUMS.txt" )
+          ls -lh dist
+
+      - name: 写入构建摘要
+        run: |
+          {
+            echo "### 官方原版 4.9.148"
+            echo
+            echo "| 项目 | 值 |"
+            echo "|---|---|"
+            echo "| uname -r | \`$KREL\` |"
+            echo "| /proc/version | \`$(cat /tmp/version.txt)\` |"
+            echo "| vermagic | \`$(cat /tmp/vermagic.txt 2>/dev/null)\` |"
+            echo "| 源码 | 华为官方开源包 4.9.148 原样 |"
+            echo "| 配置 | 出厂 config，仅关 MODULE_SIG |"
+            echo
+            echo '```'
+            cat "dist/$NAME-SHA256SUMS.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 上传 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.NAME }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
