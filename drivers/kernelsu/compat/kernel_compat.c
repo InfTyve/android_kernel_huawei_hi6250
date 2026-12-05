@@ -1,7 +1,7 @@
 #include <linux/version.h>
 #include <linux/fs.h>
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 10, 0)
-#include <linux/sched/task.h>
+#include <linux/sched.h>
 #else
 #include <linux/sched.h>
 #endif

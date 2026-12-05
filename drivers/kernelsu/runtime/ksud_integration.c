@@ -15,7 +15,7 @@
 #include <linux/version.h>
 #include "selinux/selinux.h"
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 4, 0)
-#include <linux/input-event-codes.h>
+#include <linux/input.h>
 #else
 #include <uapi/linux/input.h>
 #endif
@@ -31,7 +31,7 @@
 #include <linux/namei.h>
 #include <linux/workqueue.h>
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 11, 0)
-#include <linux/sched/signal.h>
+#include <linux/sched.h>
 #else
 #include <linux/sched.h>
 #endif

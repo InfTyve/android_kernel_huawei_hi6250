@@ -14,7 +14,7 @@
 #include <asm/memory.h>
 #endif
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 11, 0)
-#include <linux/sched/task_stack.h>
+#include <linux/sched.h>
 #else
 #include <linux/sched.h>
 #endif

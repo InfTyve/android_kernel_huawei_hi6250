@@ -1,6 +1,6 @@
 #include <linux/compiler.h>
 #include <linux/version.h>
-#include <linux/sched/signal.h>
+#include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/task_work.h>
 #include <linux/thread_info.h>

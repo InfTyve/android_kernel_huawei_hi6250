@@ -8,14 +8,14 @@
 #include <linux/types.h>
 #include <linux/version.h>
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
-#include <linux/pgtable.h>
+#include <asm/pgtable.h>
 #endif
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 14, 0)
-#include <linux/compiler_types.h>
+#include <linux/compiler.h>
 #include <linux/compiler.h>
 #endif
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 11, 0)
-#include <linux/sched/task_stack.h>
+#include <linux/sched.h>
 #else
 #include <linux/sched.h>
 #endif

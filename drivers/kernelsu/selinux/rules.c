@@ -7,9 +7,8 @@
 #include <linux/slab.h>
 #include <linux/string.h>
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 13, 0)
-#include <uapi/linux/sched/types.h>
 #elif LINUX_VERSION_CODE >= KERNEL_VERSION(4, 12, 0)
-#include <linux/sched/types.h>
+#include <linux/sched.h>
 #else
 #include <linux/sched.h>
 #endif
