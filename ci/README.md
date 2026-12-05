@@ -34,19 +34,18 @@
 Linux version 4.9.148 (TeYun@114514) (gcc version 4.9.x ...) #1 SMP PREEMPT
 ```
 
-## 三个构建目标
+## 两个构建目标
 
 | target | 源码 | uname -r | KernelSU | 用途 |
 |---|---|---|---|---|
-| `stock` | `original-4.9.148` 分支（原厂源码） | 4.9.148 | 无 | 行为等同官方内核，救砖 / 对照 |
-| `ksu` | `master`（4.9.171 + KSU） | 4.9.171 | 有 | 新内核，vendor 模块不匹配 |
-| `ksu-compat` | `master`（4.9.171 + KSU） | 4.9.148 | 有 | 新内核 + 让 vendor 模块继续加载 |
+| `ksu` | `ksu-148` 分支（官方 4.9.148 + KSU manual hook） | 4.9.148 | 有 | 日常使用 |
+| `noksu` | `ksu-148` 分支（官方 4.9.148，关闭 KSU） | 4.9.148 | 无 | 救砖 / 对照 |
 
-`ksu-compat` 的做法是在编译前把 `Makefile` 的 `SUBLEVEL` 改回 148，源码内容仍是 4.9.171。`CONFIG_MODVERSIONS` 的 CRC 由头文件声明算出，stable 补丁多数只改 `.c` 实现，所以 CRC 大概率不变——但这只是「大概率」，刷完要用 `adb shell dmesg | grep -E 'version magic|disagrees'` 验证。
+两个目标都编译官方 4.9.148 源码，`vermagic` 与 `/vendor` 华为签名 `.ko` 完全一致，不会出现模块拒载。
 
 ## KernelSU：必须用 manual hook
 
-4.9 不能用 `KSU_KPROBES_HOOK`。它的 syscall tracepoint 回调运行在关抢占的 RCU 上下文里，但 KSU 会在回调中调用 `prepare_creds()` / `commit_creds()` / `GFP_KERNEL` 分配这类可睡眠函数；init 在 `post-fs-data` 阶段 exec `ksud` 时命中，表现就是卡开机第二屏（无 KSU 的 stock/noksu 能正常开机）。
+4.9 不能用 `KSU_KPROBES_HOOK`。它的 syscall tracepoint 回调运行在关抢占的 RCU 上下文里，但 KSU 会在回调中调用 `prepare_creds()` / `commit_creds()` / `GFP_KERNEL` 分配这类可睡眠函数；init 在 `post-fs-data` 阶段 exec `ksud` 时命中，表现就是卡开机第二屏（无 KSU 的 noksu 能正常开机）。
 
 因此 KSU 目标固定 `CONFIG_KSU_MANUAL_HOOK=y`，并在以下 5 处插桩：
 
@@ -64,7 +63,7 @@ Linux version 4.9.148 (TeYun@114514) (gcc version 4.9.x ...) #1 SMP PREEMPT
 
 ```bash
 fastboot --disable-verification flash vbmeta ven/vbmeta.img
-fastboot flash kernel kernel-4.9.148-stock.img
+fastboot flash kernel kernel-4.9.148-ksu.img
 fastboot -w          # 换 config 后建议清数据，首次开机慢
 ```
 

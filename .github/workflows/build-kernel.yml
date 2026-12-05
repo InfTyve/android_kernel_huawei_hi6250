@@ -13,11 +13,9 @@ name: build-kernel
 #            变成 4.9.148-TeYun@114514 这种
 #   publish  是否发到 Release
 #
-# 目标矩阵：
-#   stock       原厂 4.9.148 源码，无 KSU           uname -r = 4.9.148
-#   ksu         4.9.171 + KSU                       uname -r = 4.9.171
-#   ksu-compat  4.9.171 + KSU，SUBLEVEL 改回 148     uname -r = 4.9.148（vendor .ko 可加载）
-#   noksu       4.9.171，无 KSU                     uname -r = 4.9.171
+# 目标矩阵（源码固定为官方 4.9.148）：
+#   ksu     官方 4.9.148 + KernelSU (manual hook)   uname -r = 4.9.148
+#   noksu   官方 4.9.148，无 KSU                   uname -r = 4.9.148
 on:
   workflow_dispatch:
     inputs:
@@ -90,36 +88,23 @@ jobs:
           if mode not in ('both', 'with', 'without'):
               mode = 'both'
 
-          # stock 永远编（救砖/对照用），其余按 ksu 模式追加
-          targets = [{
-              'target': 'stock',
-              'source_ref': 'original-4.9.148',
-              'sublevel': '148',
-              'ksu': 'false',
-              'label': '原厂 4.9.148 源码，无 KernelSU',
-          }]
+          # 只基于官方 4.9.148 源码：ksu / noksu
+          targets = []
           if mode in ('both', 'with'):
               targets.append({
                   'target': 'ksu',
-                  'source_ref': 'master',
-                  'sublevel': '171',
-                  'ksu': 'true',
-                  'label': '4.9.171 + KernelSU',
-              })
-              targets.append({
-                  'target': 'ksu-compat',
-                  'source_ref': 'master',
+                  'source_ref': 'ksu-148',
                   'sublevel': '148',
                   'ksu': 'true',
-                  'label': '4.9.171 + KernelSU，版本号报 4.9.148',
+                  'label': '官方 4.9.148 + KernelSU (manual hook)',
               })
           if mode in ('both', 'without'):
               targets.append({
                   'target': 'noksu',
-                  'source_ref': 'master',
-                  'sublevel': '171',
+                  'source_ref': 'ksu-148',
+                  'sublevel': '148',
                   'ksu': 'false',
-                  'label': '4.9.171，无 KernelSU',
+                  'label': '官方 4.9.148，无 KernelSU',
               })
 
           # 内核标识：USER@HOST，只影响 /proc/version，不影响 vermagic
@@ -202,8 +187,8 @@ jobs:
           set -euo pipefail
           export PATH="$PWD/.toolchain/bin:$PATH"
           cd src
-          # 版本号：master 树是 4.9.171，ksu-compat / stock 要让 uname -r 报 4.9.148，
-          # 这样 /vendor 里华为签名 .ko 的 vermagic 才对得上
+          # 源码固定为官方 4.9.148，uname -r 报 4.9.148，
+          # 与 /vendor 里华为签名 .ko 的 vermagic 完全一致
           sed -i "s/^SUBLEVEL = .*/SUBLEVEL = ${{ matrix.sublevel }}/" Makefile
           grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) =' Makefile
           mkdir -p ../out
@@ -340,15 +325,10 @@ jobs:
             "" \
             "| 文件 | 源码 | uname -r | KernelSU |" \
             "|---|---|---|---|" \
-            "| \`*-stock*\` | 原厂 4.9.148 | 4.9.148 | 无 |" \
-            "| \`*-ksu*\` | master 4.9.171 | 4.9.171 | 有 |" \
-            "| \`*-ksu-compat*\` | master（版本号改回 148） | 4.9.148 | 有 |" \
-            "| \`*-noksu*\` | master 4.9.171 | 4.9.171 | 无 |" \
+            "| \`*-ksu*\` | 官方 4.9.148 + KSU (manual) | 4.9.148 | 有 |" \
+            "| \`*-noksu*\` | 官方 4.9.148 | 4.9.148 | 无 |" \
             "" \
-            "关于 \`/vendor\` 的闭源 \`.ko\`：\`CONFIG_MODVERSIONS=y\` 时内核只比较 vermagic 里" \
-            "版本号之后的部分（\`SMP preempt mod_unload modversions aarch64\`），版本号本身被忽略；" \
-            "真正决定能否加载的是符号 CRC。如果 dmesg 里出现 \`disagrees\`，说明 stable 补丁改动了" \
-            "被引用的头文件，这类目标就只能用 \`stock\`。" \
+            "关于 \`/vendor\` 的闭源 \`.ko\`：源码就是官方 4.9.148，vermagic 与符号 CRC 与原厂一致，可直接加载。" \
             "" \
             "刷入：" \
             '```' \
