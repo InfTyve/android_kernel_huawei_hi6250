@@ -44,6 +44,22 @@ Linux version 4.9.148 (TeYun@114514) (gcc version 4.9.x ...) #1 SMP PREEMPT
 
 `ksu-compat` 的做法是在编译前把 `Makefile` 的 `SUBLEVEL` 改回 148，源码内容仍是 4.9.171。`CONFIG_MODVERSIONS` 的 CRC 由头文件声明算出，stable 补丁多数只改 `.c` 实现，所以 CRC 大概率不变——但这只是「大概率」，刷完要用 `adb shell dmesg | grep -E 'version magic|disagrees'` 验证。
 
+## KernelSU：必须用 manual hook
+
+4.9 不能用 `KSU_KPROBES_HOOK`。它的 syscall tracepoint 回调运行在关抢占的 RCU 上下文里，但 KSU 会在回调中调用 `prepare_creds()` / `commit_creds()` / `GFP_KERNEL` 分配这类可睡眠函数；init 在 `post-fs-data` 阶段 exec `ksud` 时命中，表现就是卡开机第二屏（无 KSU 的 stock/noksu 能正常开机）。
+
+因此 KSU 目标固定 `CONFIG_KSU_MANUAL_HOOK=y`，并在以下 5 处插桩：
+
+| 文件 | 函数 | 调用 |
+|---|---|---|
+| `fs/exec.c` | `do_execveat_common` | `ksu_handle_execveat(&fd, &filename, &argv, &envp, &flags)` |
+| `fs/open.c` | `SYSCALL_DEFINE3(faccessat)` | `ksu_handle_faccessat(&dfd, &filename, &mode, NULL)` |
+| `fs/read_write.c` | `vfs_read` | `ksu_handle_vfs_read(&file, &buf, &count, &pos)` |
+| `fs/stat.c` | `SYSCALL_DEFINE4(newfstatat)` | `ksu_handle_stat(&dfd, &filename, &flag)` |
+| `kernel/reboot.c` | `SYSCALL_DEFINE4(reboot)` | `ksu_handle_sys_reboot(magic1, magic2, cmd, &arg)` |
+
+`setresuid` 走 manual 模式下的 LSM `task_fix_setuid`，不需要额外改 `kernel/sys.c`。
+
 ## 刷入
 
 ```bash

@@ -258,5 +258,6 @@ source "drivers/cfi/Kconfig"
 source "drivers/storage_rofa/Kconfig"
 
 source "drivers/oases/Kconfig"
+source "drivers/kernelsu/Kconfig"
 
 endmenu

@@ -214,11 +214,13 @@ jobs:
           make ARCH=arm64 O="$PWD/../out" olddefconfig
           if [ -f drivers/kernelsu/Kconfig ]; then
             if [ "${{ matrix.ksu }}" = "true" ]; then
-              # 出厂 config 没开 KPROBES，KernelSU 的 manual hook 要手工插桩，
-              # 所以补开 kprobe 走 KSU_KPROBES_HOOK（纯机制，不影响 vermagic/ABI）
+              # 4.9 低于 KernelSU-Next kprobe 模式要求的 5.10；kprobe/tracepoint
+              # 回调在关抢占上下文里调用 prepare_creds 等可睡眠函数，会卡开机。
+              # 改用 manual hook，插桩点见 fs/exec.c / fs/open.c /
+              # fs/read_write.c / fs/stat.c / kernel/reboot.c
               ./scripts/config --file ../out/.config \
-                -e KPROBES -e KRETPROBES -e KPROBE_EVENTS \
-                -e KSU -d KSU_MANUAL_HOOK -e KSU_KPROBES_HOOK
+                -e KSU -e KSU_MANUAL_HOOK -d KSU_KPROBES_HOOK \
+                -d KSU_SYSCALL_TABLE_HOOK
             else
               # drivers/kernelsu/Kconfig 里 config KSU 是 default y，
               # olddefconfig 会把它自动打开（然后因为没 KPROBES 而编译失败），
