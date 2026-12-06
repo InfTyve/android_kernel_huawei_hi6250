@@ -49,6 +49,15 @@ config KSU_MANUAL_HOOK
 	help
 	  Enable manual hook support.
 
+config KSU_CACHE_LOG
+	bool "Debug: mirror kernel console to cache partition"
+	depends on KSU && KSU != m
+	default n
+	help
+	  Write kernel console output into the last 8 MiB of the cache
+	  partition. Debug only; it overwrites the tail of /cache and the
+	  cache partition should be reformatted afterwards.
+
 choice
 	prompt "KernelSU dynamic hook mode"
 	depends on KSU && !KSU_MANUAL_HOOK

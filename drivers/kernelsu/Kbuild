@@ -10,6 +10,10 @@ kernelsu-objs += hook/lsm_hooks.o
 kernelsu-objs += hook/setuid_hook.o
 kernelsu-objs += extras.o
 
+ifeq ($(CONFIG_KSU_CACHE_LOG),y)
+kernelsu-objs += debug/cache_log.o
+endif
+
 kernelsu-objs += infra/file_wrapper.o
 kernelsu-objs += infra/event_queue.o
 kernelsu-objs += infra/seccomp_cache.o

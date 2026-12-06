@@ -41,6 +41,10 @@ on:
       release_tag:
         description: 'Release tag（留空自动生成）'
         default: ''
+      cache_log:
+        description: '输出内核日志到 cache 分区末尾（debug，仅 ksu 目标）'
+        type: boolean
+        default: false
   push:
     tags:
       - 'v*'
@@ -80,6 +84,7 @@ jobs:
           KSU_MODE: ${{ inputs.ksu || 'both' }}
           KBUILD_NAME: ${{ inputs.name || 'TeYun@114514' }}
           SUFFIX: ${{ inputs.suffix }}
+          CACHE_LOG: ${{ inputs.cache_log }}
         run: |
           python3 - <<'PY'
           import json, os
@@ -88,15 +93,18 @@ jobs:
           if mode not in ('both', 'with', 'without'):
               mode = 'both'
 
-          # 只基于官方 4.9.148 源码：ksu / noksu
+          # 只基于官方 4.9.148 源码：ksu / ksu-log / noksu
+          cache_log = (os.environ.get('CACHE_LOG') or '').strip().lower() in ('true', '1', 'yes')
           targets = []
           if mode in ('both', 'with'):
               targets.append({
-                  'target': 'ksu',
+                  'target': 'ksu-log' if cache_log else 'ksu',
                   'source_ref': 'ksu-148',
                   'sublevel': '148',
                   'ksu': 'true',
-                  'label': '官方 4.9.148 + KernelSU (manual hook)',
+                  'klog': 'true' if cache_log else 'false',
+                  'label': '官方 4.9.148 + KernelSU (manual hook)' +
+                           (' + cache 日志' if cache_log else ''),
               })
           if mode in ('both', 'without'):
               targets.append({
@@ -104,6 +112,7 @@ jobs:
                   'source_ref': 'ksu-148',
                   'sublevel': '148',
                   'ksu': 'false',
+                  'klog': 'false',
                   'label': '官方 4.9.148，无 KernelSU',
               })
 
@@ -206,6 +215,9 @@ jobs:
               ./scripts/config --file ../out/.config \
                 -e KSU -e KSU_MANUAL_HOOK -d KSU_KPROBES_HOOK \
                 -d KSU_SYSCALL_TABLE_HOOK
+              if [ "${{ matrix.klog }}" = "true" ]; then
+                ./scripts/config --file ../out/.config -e KSU_CACHE_LOG
+              fi
             else
               # drivers/kernelsu/Kconfig 里 config KSU 是 default y，
               # olddefconfig 会把它自动打开（然后因为没 KPROBES 而编译失败），
@@ -326,6 +338,7 @@ jobs:
             "| 文件 | 源码 | uname -r | KernelSU |" \
             "|---|---|---|---|" \
             "| \`*-ksu*\` | 官方 4.9.148 + KSU (manual) | 4.9.148 | 有 |" \
+            "| \`*-ksu-log*\` | 官方 4.9.148 + KSU + cache 日志 | 4.9.148 | 有 |" \
             "| \`*-noksu*\` | 官方 4.9.148 | 4.9.148 | 无 |" \
             "" \
             "关于 \`/vendor\` 的闭源 \`.ko\`：源码就是官方 4.9.148，vermagic 与符号 CRC 与原厂一致，可直接加载。" \
