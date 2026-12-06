@@ -72,8 +72,9 @@ static bool kcache_open_device(void)
 		return false;
 	}
 
-	kcache_base = (size - KCACHE_REGION) & ~(loff_t)0xfff;
-	kcache_pos = kcache_base;
+	/* 从分区开头写：恢复时直接 dd 前 8 MiB，不用整个分区 */
+	kcache_base = 0;
+	kcache_pos = 0;
 	kcache_file = f;
 	kcache_ready = true;
 
